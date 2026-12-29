@@ -22,48 +22,95 @@ impl PointCloud {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(file);
         let mut line = String::new();
-        let mut vertex_count = 0;
-        let mut has_color = false;
+        let mut vertex_count: Option<usize> = None;
+        let mut properties: Vec<String> = Vec::new();
+        let mut in_vertex_element = false;
 
-        // Parse header
+        // Parse header. Property order matters: colors are not always at
+        // columns 3..6 (normals may come first), so record the order.
         loop {
             line.clear();
-            reader.read_line(&mut line).map_err(|e| e.to_string())?;
-            if line.starts_with("element vertex") {
-                vertex_count = line.split_whitespace().nth(2).unwrap().parse().unwrap();
+            let read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Err("PLY: unexpected EOF before end_header".into());
             }
-            if line.contains("red") {
-                has_color = true;
+            let trimmed = line.trim();
+            if trimmed.starts_with("format ") && !trimmed.starts_with("format ascii") {
+                return Err(format!("PLY: only ASCII format is supported, got '{trimmed}'"));
             }
-            if line.trim() == "end_header" {
+            if let Some(rest) = trimmed.strip_prefix("element ") {
+                let mut parts = rest.split_whitespace();
+                in_vertex_element = parts.next() == Some("vertex");
+                if in_vertex_element {
+                    vertex_count = Some(
+                        parts
+                            .next()
+                            .ok_or("PLY: missing vertex count")?
+                            .parse()
+                            .map_err(|_| "PLY: invalid vertex count")?,
+                    );
+                }
+            } else if in_vertex_element {
+                if let Some(rest) = trimmed.strip_prefix("property ") {
+                    if let Some(name) = rest.split_whitespace().last() {
+                        properties.push(name.to_string());
+                    }
+                }
+            }
+            if trimmed == "end_header" {
                 break;
             }
         }
 
+        let vertex_count = vertex_count.ok_or("PLY: no 'element vertex' in header")?;
+        let col = |name: &str| properties.iter().position(|p| p == name);
+        let (xi, yi, zi) = match (col("x"), col("y"), col("z")) {
+            (Some(x), Some(y), Some(z)) => (x, y, z),
+            _ => return Err("PLY: missing x/y/z vertex properties".into()),
+        };
+        let color_cols = match (col("red"), col("green"), col("blue")) {
+            (Some(r), Some(g), Some(b)) => Some((r, g, b)),
+            _ => None,
+        };
+        let needed = [xi, yi, zi]
+            .into_iter()
+            .chain(color_cols.map(|(r, g, b)| [r, g, b]).into_iter().flatten())
+            .max()
+            .unwrap_or(0);
+
         let mut cloud = PointCloud::new();
-        for _ in 0..vertex_count {
+        for n in 0..vertex_count {
             line.clear();
-            reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            let read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Err(format!("PLY: EOF at vertex {n} of {vertex_count}"));
+            }
             let vals: Vec<&str> = line.split_whitespace().collect();
-
-            cloud.points.push([
-                vals[0].parse().unwrap(),
-                vals[1].parse().unwrap(),
-                vals[2].parse().unwrap(),
-            ]);
-
-            if has_color && vals.len() >= 6 {
-                cloud.colors.push([
-                    vals[3].parse().unwrap(),
-                    vals[4].parse().unwrap(),
-                    vals[5].parse().unwrap(),
-                ]);
+            if vals.len() <= needed {
+                return Err(format!("PLY: vertex {n} has {} columns, need {}", vals.len(), needed + 1));
+            }
+            let parse_f32 = |i: usize| {
+                vals[i]
+                    .parse::<f32>()
+                    .map_err(|_| format!("PLY: vertex {n} column {i} is not a number: '{}'", vals[i]))
+            };
+            cloud.points.push([parse_f32(xi)?, parse_f32(yi)?, parse_f32(zi)?]);
+            if let Some((r, g, b)) = color_cols {
+                let parse_u8 = |i: usize| {
+                    vals[i]
+                        .parse::<u8>()
+                        .map_err(|_| format!("PLY: vertex {n} color column {i} is not 0-255: '{}'", vals[i]))
+                };
+                cloud.colors.push([parse_u8(r)?, parse_u8(g)?, parse_u8(b)?]);
             }
         }
         Ok(cloud)
     }
 
     pub fn voxel_downsample(&mut self, voxel_size: f32) {
+        if !(voxel_size > 0.0) {
+            return;
+        }
         let mut voxels: HashMap<(i32, i32, i32), (usize, [f32; 3])> = HashMap::new();
 
         for (i, p) in self.points.iter().enumerate() {
@@ -76,10 +123,18 @@ impl PointCloud {
         }
 
         let indices: Vec<usize> = voxels.values().map(|(i, _)| *i).collect();
-        self.points = indices.iter().map(|&i| self.points[i]).collect();
-        if !self.colors.is_empty() {
+        // Keep per-point attributes aligned; drop any that already were not.
+        if self.colors.len() == self.points.len() {
             self.colors = indices.iter().map(|&i| self.colors[i]).collect();
+        } else {
+            self.colors.clear();
         }
+        if self.normals.len() == self.points.len() {
+            self.normals = indices.iter().map(|&i| self.normals[i]).collect();
+        } else {
+            self.normals.clear();
+        }
+        self.points = indices.iter().map(|&i| self.points[i]).collect();
     }
 
     pub fn remove_outliers(&mut self, k: usize, std_ratio: f32) {
@@ -113,14 +168,7 @@ impl PointCloud {
         let threshold = mean_dist + std_ratio * std;
 
         let mask: Vec<bool> = distances.iter().map(|d| *d < threshold).collect();
-        self.points = self
-            .points
-            .iter()
-            .zip(&mask)
-            .filter(|(_, &m)| m)
-            .map(|(p, _)| *p)
-            .collect();
-        if !self.colors.is_empty() {
+        if self.colors.len() == self.points.len() {
             self.colors = self
                 .colors
                 .iter()
@@ -128,6 +176,26 @@ impl PointCloud {
                 .filter(|(_, &m)| m)
                 .map(|(c, _)| *c)
                 .collect();
+        } else {
+            self.colors.clear();
         }
+        if self.normals.len() == self.points.len() {
+            self.normals = self
+                .normals
+                .iter()
+                .zip(&mask)
+                .filter(|(_, &m)| m)
+                .map(|(n, _)| *n)
+                .collect();
+        } else {
+            self.normals.clear();
+        }
+        self.points = self
+            .points
+            .iter()
+            .zip(&mask)
+            .filter(|(_, &m)| m)
+            .map(|(p, _)| *p)
+            .collect();
     }
 }
